@@ -15,12 +15,15 @@ class Refuse extends Error { constructor(status, message) { super(message); this
 export function createApp({ database, state, agent, agentName = 'scripted', deliver, password = '', webhookSecret = '', demo = false, trustProxy = false, log = console.error }) {
   const live = new Set();
   let queued = false;
-  const ws = new Workspace({ state, agent, deliver, onChange() {
+  // A message is stored before it is sent, so a crash can never send it twice.
+  const storeThenSend = deliver && (async (lead, message) => { await database.flush(); await deliver(lead, message); });
+  const ws = new Workspace({ state, agent, deliver: storeThenSend, onChange() {
     database.save(ws.state);
     if (!queued) { queued = true; setImmediate(() => { queued = false; for (const r of live) r.write('data: changed\n\n'); }); }
   } });
   database.save(ws.state);
   const sessions = new Sessions(password), logins = new RateLimit(8, 10 * 6e4), chats = new RateLimit(30, 6e4), newChats = new RateLimit(5, 60 * 6e4);
+  const stored = p => p.catch(e => { log(e); throw new Refuse(503, 'The database did not answer. Your change is kept and will be saved when it is back.'); });
   const background = p => p.catch(e => log(e));
 
   const cookie = req => /(?:^|;\s*)foyer=([\w-]+)/.exec(req.headers.cookie ?? '')?.[1];
@@ -90,8 +93,9 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
       if (!String(name ?? '').trim() || !String(message ?? '').trim()) throw new Refuse(400, 'Add your name and a message.');
       if (!newChats.allow(ip(req))) throw new Refuse(429, 'Too many new chats. Try again in an hour.');
       const id = await ws.addLead({ name, contact, channel: 'Website' }), token = newToken();
-      database.saveChatToken(token, id);
+      await stored(database.saveChatToken(token, id));
       background(ws.receive({ id, text: message }));
+      await stored(database.flush());
       send(res, 201, { token, ...chatView(id) });
     },
     'GET /api/chat': (req, res) => send(res, 200, chatView(chatLead(req))),
@@ -101,6 +105,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
       if (!String(text ?? '').trim()) throw new Refuse(400, 'Write a message first.');
       if (!chats.allow(id)) throw new Refuse(429, 'Slow down a little, then try again.');
       background(ws.receive({ id, text }));
+      await stored(database.flush());
       send(res, 202, chatView(id));
     },
 
@@ -110,10 +115,11 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
       if (!verify(webhookSecret, req.headers['x-foyer-timestamp'], raw, req.headers['x-foyer-signature'])) throw new Refuse(401, 'The signature does not match.');
       const m = json(raw);
       if (![m.id, m.from, m.text].every(v => typeof v === 'string' && v.trim()) || !CHANNELS.includes(m.channel)) throw new Refuse(400, `Needs id, from, text and a channel (${CHANNELS.join(', ')}).`);
-      if (!database.firstSeen(`${m.channel}:${m.id}`)) return send(res, 200, { duplicate: true });
+      if (!await stored(database.firstSeen(`${m.channel}:${m.id}`))) return send(res, 200, { duplicate: true });
       const from = m.from.trim().slice(0, 120);
       const id = ws.state.leads.findLast(l => l.channel === m.channel && l.contact === from)?.id ?? await ws.addLead({ name: String(m.name || from), contact: from, channel: m.channel });
       background(ws.receive({ id, text: m.text })); // answer the provider now, the customer when the agent is ready
+      await stored(database.flush());
       send(res, 202, { lead: id });
     },
   };
@@ -125,6 +131,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     let result;
     try { result = await ws[name](args); }
     catch (e) { if (e instanceof TypeError || e?.code) throw e; throw new Refuse(400, e.message); }
+    await stored(database.flush());
     send(res, 200, { result: result ?? null, ...snapshot() });
   }
 

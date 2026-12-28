@@ -6,21 +6,20 @@ The demo business is a fictional kitchen studio, and every person in the demo da
 
 ## Run it
 
-Needs Node 22.13 or newer.
+Needs Node 22.13 or newer and a free [Neon](https://neon.com) Postgres database. No AI key is needed.
 
 ```bash
 npm install
+cp .env.example .env   # then paste your Neon connection string into .env
 npm start
 ```
+
+The first start creates the tables and the demo leads. Everything lives in a schema called `foyer`, so the same Neon database can hold other projects.
 
 - Team app: http://127.0.0.1:4300
 - What a customer sees: http://127.0.0.1:4300/chat.html
 
-It works straight away with a scripted agent. To have Claude hold the conversations:
-
-```bash
-ANTHROPIC_API_KEY=your-key npm start
-```
+The agent that holds the conversations is written in code: it reads budgets, dates, places and choices from ordinary messages, and needs no AI service. If you ever want Claude to hold them instead, set `ANTHROPIC_API_KEY`. Everything else stays the same.
 
 ## What it does
 
@@ -35,7 +34,9 @@ ANTHROPIC_API_KEY=your-key npm start
 
 ## Design decisions
 
-**The model talks, code decides.** Claude has six tools and no other way to change anything. It never sets the score: it records answers, and [`score.js`](public/core/score.js) does the arithmetic. [`tools.js`](public/core/tools.js) refuses to book an unqualified lead, and refuses an answer whose quote is not in the customer's messages. A persuasive customer cannot talk the agent past those checks.
+**Safe with a database that sleeps.** Neon pauses when idle, so the server works from memory and stores every change in one transaction. A dropped connection is retried and nothing is lost. A message is stored before it is sent, and a newly started server locks out an older one, so two can never overwrite each other. See [`database.js`](server/database.js).
+
+**The agent talks, the rules decide.** The scripted agent and Claude share six tools and have no other way to change anything. Neither sets the score: they record answers, and [`score.js`](public/core/score.js) does the arithmetic. [`tools.js`](public/core/tools.js) refuses to book an unqualified lead, and refuses an answer whose quote is not in the customer's messages. A persuasive customer cannot talk the agent past those checks.
 
 **One engine, two homes.** [`public/core`](public/core) has no dependencies and runs unchanged in Node and in the browser. The server adds the database, sign-in and real channels. Hosting `public/` on any static host gives a demo that needs no server.
 
@@ -45,7 +46,7 @@ ANTHROPIC_API_KEY=your-key npm start
 customer ─ chat page or signed webhook ─┐
                                         ├─ Workspace (public/core) ─ agent (Claude or scripted) ─ tools ─ score, calendar
 team ───── browser app ─ commands API ──┘        │
-                                                 ├─ SQLite (server/database.js)
+                                                 ├─ Neon Postgres (server/database.js)
                                                  └─ outgoing webhook (server/deliver.js)
 ```
 
@@ -53,12 +54,13 @@ team ───── browser app ─ commands API ──┘        │
 
 | Variable | Meaning |
 |---|---|
-| `ANTHROPIC_API_KEY` | Turns on the Claude agent |
+| `DATABASE_URL` | Your Neon connection string. Required |
+| `DATABASE_SCHEMA` | Default `foyer` |
+| `ANTHROPIC_API_KEY` | Optional. Turns on the Claude agent |
 | `AGENT` | `claude` or `scripted`, to choose one yourself |
 | `CLAUDE_MODEL` | Default `claude-opus-5-6` |
 | `ADMIN_PASSWORD` | Team sign-in. Required, with at least 10 characters, when `HOST` is not local |
 | `HOST`, `PORT` | Default `127.0.0.1` and `4300` |
-| `DATABASE_FILE` | Default `data/foyer.db` |
 | `DEMO` | `0` starts empty and removes the demo clock and "Write as the customer" |
 | `WEBHOOK_SECRET` | Signs webhooks in both directions |
 | `OUTBOUND_WEBHOOK_URL` | Where to post outgoing messages. Without it, messages are simulated |
@@ -69,7 +71,7 @@ With Docker:
 
 ```bash
 docker build -t foyer .
-docker run -p 4300:4300 -e ADMIN_PASSWORD=choose-a-long-one -e TZ=America/Toronto -v foyer-data:/app/data foyer
+docker run -p 4300:4300 -e DATABASE_URL=your-neon-string -e ADMIN_PASSWORD=choose-a-long-one -e TZ=America/Toronto foyer
 ```
 
 ## Connecting real channels
@@ -84,10 +86,12 @@ Incoming: `POST /hooks/inbound` with `{"id", "from", "name", "channel", "text"}`
 npm test
 ```
 
-They cover reading answers, scoring, double bookings, follow-up timing, opt-outs, takeover, persistence, sign-in, webhooks and the Claude tool loop (against a local stand-in for the API, so no key is needed).
+The server tests need a Postgres to work in, by default `postgres://postgres:postgres@127.0.0.1:5432/postgres`. Set `TEST_DATABASE_URL` to use another. Each test makes its own schema and removes it.
+
+They cover reading answers, scoring, double bookings, follow-up timing, opt-outs, takeover, storage, dropped connections, sign-in, webhooks and the Claude tool loop (against a local stand-in for the API, so no key is needed).
 
 ## Limits
 
 - One server process and one shared team password. Several servers or user accounts would need a different store and sign-in.
-- The scripted agent understands common English phrasing only. Claude handles the rest.
+- The scripted agent understands common English phrasing only. When it cannot follow, it asks again, then hands over to a person.
 - Visit times use the server's time zone, and the browser shows them in its own.

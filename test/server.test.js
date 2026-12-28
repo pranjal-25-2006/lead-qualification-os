@@ -1,11 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
 import Anthropic from '@anthropic-ai/sdk';
-import { Database } from '../server/database.js';
+import { Database, Superseded } from '../server/database.js';
 import { createApp } from '../server/app.js';
 import { claudeAgent } from '../server/claude-agent.js';
 import { webhookDelivery } from '../server/deliver.js';
@@ -14,26 +12,65 @@ import { emptyState } from '../public/core/workspace.js';
 import { seedState } from '../public/core/seed.js';
 
 const listen = s => new Promise(r => s.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${s.address().port}`)));
+// Each test gets its own schema in a real Postgres, removed afterwards.
+const DB = process.env.TEST_DATABASE_URL || 'postgres://postgres:postgres@127.0.0.1:5432/postgres';
+const freshSchema = () => 'foyer_test_' + randomBytes(6).toString('hex');
+async function open(t, schema = freshSchema(), options = {}) {
+  const db = new Database(DB, { schema, log() {}, retry: 10, ...options }), state = await db.open();
+  t.after(async () => { await db.close(); });
+  return { db, state, schema };
+}
+async function drop(t, schema) { t.after(async () => { const d = new Database(DB, { log() {} }); await d.pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); await d.pool.end(); }); }
 async function start(t, options = {}) {
-  const database = new Database(':memory:'), app = createApp({ database, state: emptyState(), demo: true, log() {}, ...options }), url = await listen(app.server);
-  t.after(() => { app.stop(); database.close(); });
+  const { db: database, schema } = await open(t); await drop(t, schema);
+  const app = createApp({ database, state: emptyState(), demo: true, log() {}, ...options }), url = await listen(app.server);
+  t.after(() => app.stop());
   const post = (path, body, headers = {}) => fetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) });
   return { app, url, post, database };
 }
 const until = async check => { for (let i = 0; i < 100; i++) { if (await check()) return; await new Promise(r => setTimeout(r, 20)); } assert.fail('Timed out'); };
 
+const plain = s => { const c = JSON.parse(JSON.stringify(s)); c.leads.sort((x, y) => x.id.localeCompare(y.id)); c.blocked.sort(); return c; };
 test('everything survives a restart', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'foyer-')); t.after(() => rmSync(dir, { recursive: true }));
-  const state = await seedState(); state.leads[0].facts.scope.note = undefined;
-  const a = new Database(join(dir, 'x.db')); a.save(state); a.close();
-  const b = new Database(join(dir, 'x.db')), back = b.load(); b.close();
-  const plain = s => { const c = JSON.parse(JSON.stringify(s)); c.leads.sort((x, y) => x.id.localeCompare(y.id)); c.blocked.sort(); return c; };
-  assert.deepEqual(plain(back), plain({ ...state, seq: state.seq }));
+  const a = await open(t); await drop(t, a.schema); assert.equal(a.state, null);
+  const state = await seedState(); a.db.save(state); await a.db.flush();
+  assert.deepEqual(plain((await open(t, a.schema)).state), plain(state));
 });
-test('the database itself refuses a double booking', async () => {
-  const db = new Database(':memory:'), state = await seedState(), [a, b] = state.leads.filter(l => l.booking);
-  b.booking.start = a.booking.start;
-  assert.throws(() => db.save(state), /UNIQUE/); assert.equal(db.load(), null); db.close();
+test('later changes, deletions and swapped visits are stored', async t => {
+  const { db, schema } = await open(t); await drop(t, schema);
+  const state = await seedState(); db.save(state); await db.flush();
+  const [a, b] = state.leads.filter(l => l.booking); [a.booking.start, b.booking.start] = [b.booking.start, a.booking.start];
+  a.log.at(-1).failed = true; a.log.push({ id: 'new', at: 1e12, kind: 'in', text: 'One more' }); a.facts = {}; state.leads.splice(state.leads.findIndex(l => !l.booking), 1);
+  db.save(state); await db.flush();
+  assert.deepEqual(plain((await open(t, schema)).state), plain(state));
+});
+test('the database itself refuses a double booking', async t => {
+  const { db, schema } = await open(t); await drop(t, schema);
+  const state = await seedState(), [a, b] = state.leads.filter(l => l.booking); b.booking.start = a.booking.start;
+  db.save(state); await assert.rejects(db.flush(), /unique/);
+  assert.equal((await open(t, schema)).state, null); // nothing was half-written
+});
+test('text that Postgres cannot store does not block saving', async t => {
+  const { db, schema } = await open(t); await drop(t, schema);
+  const state = await seedState(); state.leads[0].note = 'a\0b\ud83d'; db.save(state); await db.flush();
+  assert.equal((await open(t, schema)).state.leads.find(l => l.id === state.leads[0].id).note, 'ab\ufffd');
+});
+test('a server that has been replaced cannot overwrite the new one', async t => {
+  let told; const old = await open(t, undefined, { onSuperseded: e => { told = e; } }); await drop(t, old.schema);
+  const state = await seedState(); old.db.save(state); await old.db.flush();
+  const next = await open(t, old.schema);
+  state.leads[0].note = 'stale'; old.db.save(state); await assert.rejects(old.db.flush(), Superseded); assert.ok(told);
+  next.state.leads[0].note = 'fresh'; next.db.save(next.state); await next.db.flush();
+  assert.equal((await open(t, old.schema)).state.leads.find(l => l.id === next.state.leads[0].id).note, 'fresh');
+});
+test('a dropped connection loses nothing', async t => {
+  const { db, schema } = await open(t); await drop(t, schema);
+  const state = await seedState(); db.save(state); await db.flush();
+  const killer = new Database(DB, { log() {} }); t.after(() => killer.pool.end());
+  await killer.pool.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid() AND datname = current_database() AND state = $2', ['COMMIT%', 'idle']);
+  state.leads[0].note = 'after the drop'; db.save(state);
+  await until(() => db.flush().then(() => true, () => false));
+  assert.equal((await open(t, schema)).state.leads.find(l => l.id === state.leads[0].id).note, 'after the drop');
 });
 test('leads can be added and answered through the API', async t => {
   const { post, url } = await start(t);
