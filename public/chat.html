@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chat with us</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230d3b45'/%3E%3Cpath d='M5 13V4h6v9' fill='none' stroke='white' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header><h1 id="who">Chat with us</h1></header>
+<main class="talk" style="width:min(720px,100%);margin:0 auto;overflow:hidden">
+  <div class="log" id="log" aria-live="polite"></div>
+  <form class="write" id="form">
+    <div class="row" id="intro"><label class="grow">Your name<input id="name" autocomplete="name" maxlength="80" required></label><label class="grow">Phone or email<input id="contact" maxlength="120"></label></div>
+    <div class="send"><textarea id="text" aria-label="Message" placeholder="Tell us about your project" required></textarea><button class="go">Send</button></div>
+    <p class="small dim">You are chatting with an AI assistant. Ask for a person at any time.</p>
+  </form>
+</main>
+<div id="toast" role="status"></div>
+<script type="module" src="chat.js"></script>
+</body>
+</html>

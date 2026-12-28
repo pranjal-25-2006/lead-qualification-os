@@ -1,0 +1,161 @@
+// The HTTP server: team API, live updates, the public chat, signed webhooks and static files.
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { extname, join, normalize, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Workspace, COMMANDS, CHANNELS } from '../public/core/workspace.js';
+import { evaluate, describe } from '../public/core/score.js';
+import { Sessions, RateLimit, verify, newToken } from './security.js';
+
+const ROOT = fileURLToPath(new URL('../public/', import.meta.url));
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+class Refuse extends Error { constructor(status, message) { super(message); this.status = status; } }
+
+export function createApp({ database, state, agent, agentName = 'scripted', deliver, password = '', webhookSecret = '', demo = false, trustProxy = false, log = console.error }) {
+  const live = new Set();
+  let queued = false;
+  const ws = new Workspace({ state, agent, deliver, onChange() {
+    database.save(ws.state);
+    if (!queued) { queued = true; setImmediate(() => { queued = false; for (const r of live) r.write('data: changed\n\n'); }); }
+  } });
+  database.save(ws.state);
+  const sessions = new Sessions(password), logins = new RateLimit(8, 10 * 6e4), chats = new RateLimit(30, 6e4), newChats = new RateLimit(5, 60 * 6e4);
+  const background = p => p.catch(e => log(e));
+
+  const cookie = req => /(?:^|;\s*)foyer=([\w-]+)/.exec(req.headers.cookie ?? '')?.[1];
+  const ip = req => (trustProxy && req.headers['x-forwarded-for']?.split(',').at(-1).trim()) || req.socket.remoteAddress;
+  const team = req => {
+    if (password) { if (!sessions.valid(cookie(req))) throw new Refuse(401, 'Please sign in.'); }
+    // No password means local use only. Checking Host stops other websites reaching it through DNS tricks.
+    else if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.headers.host ?? '')) throw new Refuse(403, 'Set ADMIN_PASSWORD to use Foyer from another address.');
+  };
+  const sameSite = req => {
+    const o = req.headers.origin;
+    if (o && new URL(o).host !== req.headers.host) throw new Refuse(403, 'That request came from another site.');
+    if (!/^application\/json\b/.test(req.headers['content-type'] ?? '')) throw new Refuse(415, 'Send JSON.');
+  };
+  async function body(req) {
+    let size = 0; const parts = [];
+    for await (const c of req) { if ((size += c.length) > 256_000) throw new Refuse(413, 'That is too large.'); parts.push(c); }
+    return Buffer.concat(parts).toString('utf8');
+  }
+  const json = text => { try { const v = JSON.parse(text || '{}'); if (v && typeof v === 'object' && !Array.isArray(v)) return v; } catch {} throw new Refuse(400, 'Send a JSON object.'); };
+  const send = (res, status, data, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(data)); };
+  const snapshot = () => ({ state: ws.state, busy: [...ws.busy], now: ws.now(), agent: agentName, demo, login: !!password });
+
+  const chatView = id => {
+    const l = ws.lead(id);
+    return { name: l.name, business: ws.state.playbook.business, typing: ws.busy.has(id), messages: l.log.filter(m => m.kind !== 'event').map(m => ({ from: m.kind === 'in' ? 'me' : 'them', text: m.text, at: m.at })) };
+  };
+  const chatLead = req => {
+    const id = database.leadForToken(String(req.headers.authorization ?? '').replace(/^Bearer /, ''));
+    if (!id) throw new Refuse(401, 'This chat has ended.');
+    return id;
+  };
+
+  const routes = {
+    'GET /api/health': (req, res) => send(res, 200, { ok: true }),
+    'POST /api/login': async (req, res) => {
+      sameSite(req);
+      if (!logins.allow(ip(req))) throw new Refuse(429, 'Too many tries. Wait ten minutes.');
+      const token = sessions.login(json(await body(req)).password);
+      if (!token) throw new Refuse(401, 'That password is not right.');
+      const secure = trustProxy && req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+      send(res, 200, { ok: true }, { 'set-cookie': `foyer=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800${secure}` });
+    },
+    'POST /api/logout': (req, res) => { sameSite(req); sessions.logout(cookie(req)); send(res, 200, { ok: true }, { 'set-cookie': 'foyer=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' }); },
+    'GET /api/state': (req, res) => { team(req); send(res, 200, snapshot()); },
+    'GET /api/events': (req, res) => {
+      team(req);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
+      res.write(': connected\n\n'); live.add(res);
+      const beat = setInterval(() => res.write(': still here\n\n'), 25_000);
+      res.on('close', () => { clearInterval(beat); live.delete(res); });
+    },
+    'GET /api/leads.csv': (req, res) => {
+      team(req);
+      // A leading = + - @ would run as a formula in a spreadsheet, so it is quoted off.
+      const cell = v => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+      const p = ws.state.playbook, rows = [['Name', 'Contact', 'Channel', 'Stage', 'Score', ...p.fields.map(f => f.label), 'Visit', 'Note']];
+      for (const l of ws.state.leads) rows.push([l.name, l.contact, l.channel, l.stage, evaluate(p, l.facts).score, ...p.fields.map(f => l.facts[f.id] ? describe(f, l.facts[f.id]) : ''), l.booking ? new Date(l.booking.start).toISOString() : '', l.note]);
+      res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="leads.csv"', 'cache-control': 'no-store' });
+      res.end(rows.map(r => r.map(cell).join(',')).join('\r\n'));
+    },
+
+    // What a customer sees at /chat.html. A random token ties the browser to its own conversation only.
+    'POST /api/chat/start': async (req, res) => {
+      sameSite(req);
+      const { name, contact, message } = json(await body(req));
+      if (!String(name ?? '').trim() || !String(message ?? '').trim()) throw new Refuse(400, 'Add your name and a message.');
+      if (!newChats.allow(ip(req))) throw new Refuse(429, 'Too many new chats. Try again in an hour.');
+      const id = await ws.addLead({ name, contact, channel: 'Website' }), token = newToken();
+      database.saveChatToken(token, id);
+      background(ws.receive({ id, text: message }));
+      send(res, 201, { token, ...chatView(id) });
+    },
+    'GET /api/chat': (req, res) => send(res, 200, chatView(chatLead(req))),
+    'POST /api/chat': async (req, res) => {
+      sameSite(req);
+      const id = chatLead(req), { text } = json(await body(req));
+      if (!String(text ?? '').trim()) throw new Refuse(400, 'Write a message first.');
+      if (!chats.allow(id)) throw new Refuse(429, 'Slow down a little, then try again.');
+      background(ws.receive({ id, text }));
+      send(res, 202, chatView(id));
+    },
+
+    // Messages from WhatsApp, Instagram, SMS or a form, forwarded by the provider or an automation.
+    'POST /hooks/inbound': async (req, res) => {
+      const raw = await body(req);
+      if (!verify(webhookSecret, req.headers['x-foyer-timestamp'], raw, req.headers['x-foyer-signature'])) throw new Refuse(401, 'The signature does not match.');
+      const m = json(raw);
+      if (![m.id, m.from, m.text].every(v => typeof v === 'string' && v.trim()) || !CHANNELS.includes(m.channel)) throw new Refuse(400, `Needs id, from, text and a channel (${CHANNELS.join(', ')}).`);
+      if (!database.firstSeen(`${m.channel}:${m.id}`)) return send(res, 200, { duplicate: true });
+      const from = m.from.trim().slice(0, 120);
+      const id = ws.state.leads.findLast(l => l.channel === m.channel && l.contact === from)?.id ?? await ws.addLead({ name: String(m.name || from), contact: from, channel: m.channel });
+      background(ws.receive({ id, text: m.text })); // answer the provider now, the customer when the agent is ready
+      send(res, 202, { lead: id });
+    },
+  };
+
+  async function command(req, res, name) {
+    team(req); sameSite(req);
+    if (!COMMANDS.includes(name) || (name === 'advance' && !demo)) throw new Refuse(404, 'Unknown command.');
+    const args = json(await body(req));
+    let result;
+    try { result = await ws[name](args); }
+    catch (e) { if (e instanceof TypeError || e?.code) throw e; throw new Refuse(400, e.message); }
+    send(res, 200, { result: result ?? null, ...snapshot() });
+  }
+
+  async function file(req, res, path) {
+    if (path === '/') path = '/index.html';
+    const full = normalize(join(ROOT, path));
+    if (!full.startsWith(ROOT) || full.split(sep).some(p => p.startsWith('.')) || !TYPES[extname(full)]) throw new Refuse(404, 'Not found.');
+    let data; try { data = await readFile(full); } catch { throw new Refuse(404, 'Not found.'); }
+    if (extname(full) === '.html') data = String(data).replace('data-backend="browser"', 'data-backend="server"');
+    res.writeHead(200, { 'content-type': TYPES[extname(full)], 'content-security-policy': CSP, 'cache-control': 'no-cache' });
+    res.end(req.method === 'HEAD' ? undefined : data);
+  }
+
+  const server = createServer(async (req, res) => {
+    res.setHeader('x-content-type-options', 'nosniff'); res.setHeader('referrer-policy', 'no-referrer');
+    try {
+      const path = decodeURIComponent(new URL(req.url, 'http://x').pathname), key = `${req.method} ${path}`;
+      if (Object.hasOwn(routes, key)) return await routes[key](req, res);
+      const c = /^POST \/api\/commands\/(\w+)$/.exec(key);
+      if (c) return await command(req, res, c[1]);
+      if ((req.method === 'GET' || req.method === 'HEAD') && !path.startsWith('/api/')) return await file(req, res, path);
+      throw new Refuse(404, 'Not found.');
+    } catch (e) {
+      const status = e.status ?? (e instanceof URIError ? 400 : 500);
+      if (status === 500) log(e);
+      if (!res.headersSent) send(res, status, { error: status === 500 ? 'Something went wrong on the server.' : e.message }); else res.end();
+    }
+  });
+  let ticking = false;
+  const timer = setInterval(() => { if (!ticking) { ticking = true; background(ws.tick()).finally(() => { ticking = false; }); } }, 15_000);
+  timer.unref();
+  server.on('close', () => clearInterval(timer));
+  return { server, ws, stop() { for (const r of live) r.end(); server.close(); server.closeAllConnections(); } };
+}
