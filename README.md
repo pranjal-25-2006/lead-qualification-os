@@ -4,6 +4,8 @@ An AI lead qualification system. It answers new enquiries, finds out whether the
 
 The demo business is a fictional kitchen studio, and every person in the demo data is invented.
 
+**[Try it live](https://foyer-leads.vercel.app)**: it opens on the dashboard, no password. The data is wiped and made again each day.
+
 ![Dashboard with charts of enquiries, budget and busy hours](docs/dashboard.png)
 
 | Inbox | Pipeline | Agent rules |
