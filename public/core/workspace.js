@@ -10,7 +10,7 @@ import { scriptedAgent, offerText } from './scripted.js';
 
 export const STAGES = [
   { id: 'new', label: 'New' }, { id: 'qualifying', label: 'Qualifying' }, { id: 'qualified', label: 'Qualified' },
-  { id: 'booked', label: 'Visit booked' }, { id: 'nurture', label: 'Later' }, { id: 'lost', label: 'Not a fit' },
+  { id: 'booked', label: 'Visit booked' }, { id: 'won', label: 'Won' }, { id: 'nurture', label: 'Later' }, { id: 'lost', label: 'Not a fit' },
 ];
 export const CHANNELS = ['Website', 'WhatsApp', 'Instagram', 'SMS', 'Email'];
 
@@ -122,10 +122,11 @@ export class Workspace {
   plan(lead) {
     const p = this.state.playbook;
     lead.followUp = null;
+    if (lead.optedOut || lead.stage === 'lost' || lead.stage === 'won') return;
     if (lead.booking) {
       const at = dayBefore(p, lead.booking.start);
-      if (at > this.now() && !lead.optedOut) lead.followUp = { kind: 'reminder', at };
-    } else if (lead.optedOut || lead.mode === 'human' || lead.stage === 'lost') return;
+      if (at > this.now()) lead.followUp = { kind: 'reminder', at };
+    } else if (lead.mode === 'human') return;
     else if (lead.stage === 'nurture') lead.followUp = { kind: 'check-in', at: politeTime(p, this.now() + (lead.pause?.days ?? p.checkInDays) * DAYS) };
     else if (p.followUps.length) lead.followUp = { kind: 'nudge', step: 0, at: politeTime(p, this.now() + p.followUps[0].afterDays * DAYS) };
   }

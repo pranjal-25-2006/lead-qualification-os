@@ -67,7 +67,7 @@ test('a dropped connection loses nothing', async t => {
   const { db, schema } = await open(t); await drop(t, schema);
   const state = await seedState(); db.save(state); await db.flush();
   const killer = new Database(DB, { log() {} }); t.after(() => killer.pool.end());
-  await killer.pool.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid() AND datname = current_database() AND state = $2', ['COMMIT%', 'idle']);
+  await killer.pool.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE $1 AND pid <> pg_backend_pid() AND datname = current_database() AND state = $2', [`%${schema}%save_changes%`, 'idle']);
   state.leads[0].note = 'after the drop'; db.save(state);
   await until(() => db.flush().then(() => true, () => false));
   assert.equal((await open(t, schema)).state.leads.find(l => l.id === state.leads[0].id).note, 'after the drop');
@@ -158,4 +158,24 @@ test('the Claude agent runs our tools through the real SDK', async t => {
   assert.equal(l.log.at(-1).text, 'Thanks! Where is the home?');
   assert.match(JSON.stringify(asked[1].messages.at(-1)), /not in anything the customer wrote/);
   assert.equal(asked[0].tools.length, 6);
+});
+test('a full save is one call to the database', async t => {
+  const { db, schema } = await open(t); await drop(t, schema);
+  const calls = [], query = db.pool.query.bind(db.pool); db.pool.query = (...a) => { calls.push(a[0]); return query(...a); };
+  db.save(await seedState()); await db.flush();
+  assert.equal(calls.length, 1);
+});
+test('the demo can be reset, and the reset survives a restart', async t => {
+  const { post, app, database } = await start(t);
+  await post('/api/commands/addLead', { name: 'Extra Person', channel: 'SMS' });
+  assert.equal((await post('/api/commands/resetDemo', {})).status, 200);
+  assert.ok(app.ws.state.leads.length > 100); assert.ok(!app.ws.state.leads.some(l => l.name === 'Extra Person'));
+  assert.equal((await post('/api/commands/resetDemo', {})).status, 200); // twice, over its own data
+  assert.deepEqual(plain((await open(t, database.schema)).state), plain(app.ws.state));
+  assert.equal((await (await start(t, { demo: false })).post('/api/commands/resetDemo', {})).status, 404);
+});
+test('only the customer chat may be shown inside another website', async t => {
+  const { url } = await start(t, { password: 'correct horse battery' }), policy = async p => (await fetch(url + p)).headers.get('content-security-policy');
+  assert.match(await policy('/chat.html'), /frame-ancestors \*/); assert.match(await policy('/'), /frame-ancestors 'none'/); assert.match(await policy('/index.html'), /frame-ancestors 'none'/);
+  assert.deepEqual(await (await fetch(url + '/api/business')).json(), { name: 'Marlow Kitchens' });
 });

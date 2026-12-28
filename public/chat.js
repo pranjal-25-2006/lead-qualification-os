@@ -11,10 +11,12 @@ async function ask(path, body) {
 }
 function draw(chat) {
   const key = JSON.stringify([chat.messages.length, chat.typing]); if (key === shown) return; shown = key;
-  $('who').textContent = chat.business; $('intro').hidden = true; $('intro').style.display = 'none'; $('name').required = false;
-  $('log').replaceChildren(...chat.messages.map(m => Object.assign(document.createElement('div'), { className: `msg ${m.from === 'me' ? 'out' : 'in'}`, textContent: m.text })), ...(chat.typing ? [Object.assign(document.createElement('span'), { className: 'did', style: 'align-self:flex-start', textContent: 'Writing…' })] : []));
+  $('who').textContent = chat.business; $('intro').hidden = true; $('intro').style.display = 'none'; $('name').required = false; $('text').placeholder = 'Write a message';
+  $('log').replaceChildren(...chat.messages.map(m => Object.assign(document.createElement('div'), { className: `msg ${m.from === 'me' ? 'out' : 'in'}`, textContent: m.text })), ...(chat.typing ? [typing()] : []));
   $('log').scrollTop = $('log').scrollHeight;
 }
+const typing = () => { const e = Object.assign(document.createElement('span'), { className: 'typing', role: 'img', ariaLabel: 'Writing' }); e.append(...[1, 2, 3].map(() => document.createElement('i'))); return e; };
+const greeting = text => $('log').replaceChildren(Object.assign(document.createElement('div'), { className: 'msg in', textContent: text }));
 async function poll() {
   if (token) try { draw(await ask('api/chat')); } catch (e) { if (e.status === 401) { token = null; try { sessionStorage.removeItem('foyer-chat'); } catch {} } }
   setTimeout(poll, document.hidden ? 10_000 : 1500);
@@ -29,4 +31,5 @@ $('form').addEventListener('submit', async e => {
   } catch (err) { $('text').value ||= text; $('toast').textContent = err.message; }
 });
 $('text').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit(); } });
+if (!token) ask('api/business').then(b => { if (!token) { $('who').textContent = b.name; greeting(`Hello! Tell us what you have in mind and we will answer right away.`); } }).catch(() => {});
 poll();

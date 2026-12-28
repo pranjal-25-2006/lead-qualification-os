@@ -1,9 +1,11 @@
 // The HTTP server: team API, live updates, the public chat, signed webhooks and static files.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { gzipSync } from 'node:zlib';
 import { extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Workspace, COMMANDS, CHANNELS } from '../public/core/workspace.js';
+import { seedState } from '../public/core/seed.js';
 import { evaluate, describe } from '../public/core/score.js';
 import { Sessions, RateLimit, verify, newToken } from './security.js';
 
@@ -44,7 +46,12 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     return Buffer.concat(parts).toString('utf8');
   }
   const json = text => { try { const v = JSON.parse(text || '{}'); if (v && typeof v === 'object' && !Array.isArray(v)) return v; } catch {} throw new Refuse(400, 'Send a JSON object.'); };
-  const send = (res, status, data, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers }); res.end(JSON.stringify(data)); };
+  const send = (res, status, data, headers = {}) => {
+    let out = Buffer.from(JSON.stringify(data));
+    const zip = out.length > 4000 && /\bgzip\b/.test(res.req.headers['accept-encoding'] ?? '');
+    if (zip) out = gzipSync(out);
+    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...(zip && { 'content-encoding': 'gzip' }), ...headers }); res.end(out);
+  };
   const snapshot = () => ({ state: ws.state, busy: [...ws.busy], now: ws.now(), agent: agentName, demo, login: !!password });
 
   const chatView = id => {
@@ -98,6 +105,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
       await stored(database.flush());
       send(res, 201, { token, ...chatView(id) });
     },
+    'GET /api/business': (req, res) => send(res, 200, { name: ws.state.playbook.business }),
     'GET /api/chat': (req, res) => send(res, 200, chatView(chatLead(req))),
     'POST /api/chat': async (req, res) => {
       sameSite(req);
@@ -126,10 +134,10 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
 
   async function command(req, res, name) {
     team(req); sameSite(req);
-    if (!COMMANDS.includes(name) || (name === 'advance' && !demo)) throw new Refuse(404, 'Unknown command.');
+    if (![...COMMANDS, ...(demo ? ['resetDemo'] : [])].includes(name) || (name === 'advance' && !demo)) throw new Refuse(404, 'Unknown command.');
     const args = json(await body(req));
     let result;
-    try { result = await ws[name](args); }
+    try { if (name === 'resetDemo') { ws.state = await seedState(Date.now(), ws.state.seq); ws.onChange(); } else result = await ws[name](args); }
     catch (e) { if (e instanceof TypeError || e?.code) throw e; throw new Refuse(400, e.message); }
     await stored(database.flush());
     send(res, 200, { result: result ?? null, ...snapshot() });
@@ -141,7 +149,8 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     if (!full.startsWith(ROOT) || full.split(sep).some(p => p.startsWith('.')) || !TYPES[extname(full)]) throw new Refuse(404, 'Not found.');
     let data; try { data = await readFile(full); } catch { throw new Refuse(404, 'Not found.'); }
     if (extname(full) === '.html') data = String(data).replace('data-backend="browser"', 'data-backend="server"');
-    res.writeHead(200, { 'content-type': TYPES[extname(full)], 'content-security-policy': CSP, 'cache-control': 'no-cache' });
+    res.writeHead(200, { 'content-type': TYPES[extname(full)], 'content-security-policy': path === '/chat.html' ? CSP.replace("frame-ancestors 'none'", 'frame-ancestors *') : CSP, // the website widget shows the chat page in a frame
+      'cache-control': 'no-cache' });
     res.end(req.method === 'HEAD' ? undefined : data);
   }
 

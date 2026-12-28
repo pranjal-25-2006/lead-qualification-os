@@ -3,19 +3,40 @@
 <head>
 <meta charset="utf-8">
 <title>Foyer lead desk</title>
-<meta name="claude:search" content="A working lead qualification app for a fictional kitchen studio. An AI agent chats with new enquiries, scores them against a points bar, books visits and sends follow-ups. Open an enquiry, write as the customer and watch the score, stage and calendar change. Also called an AI CRM, lead inbox or appointment-setting agent. Petrol header, white panels, coral accent.">
+<meta name="claude:search" content="A working AI lead qualification system for a fictional kitchen studio. Dashboard with charts of enquiries, qualified leads, visits, budget and busy hours; shared inbox where an AI agent chats and scores each lead; lead table and pipeline board; visit calendar; follow-ups; agent rules; channel setup. Also called an AI CRM, lead inbox or appointment-setting agent. Dark petrol sidebar with an arched doorway, light canvas, teal and coral.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Familjen+Grotesk:wght@600;700&family=Instrument+Sans:wght@400;500;600&display=swap">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230d3b45'/%3E%3Cpath d='M5 13V4h6v9' fill='none' stroke='white' stroke-width='1.6'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400..700&display=swap">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230c2e35'/%3E%3Cpath d='M9 26V15a7 7 0 0 1 14 0v11z' fill='%23ffc98a'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header>
-  <h1>Foyer</h1>
-  <nav id="tabs" aria-label="Views"></nav>
-  <div class="tools" id="tools"></div>
-</header>
+<aside class="side">
+  <h1><svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><path d="M5 29V15a11 11 0 0 1 22 0v14z" fill="#1c4a53"/><path d="M10 29V16a6 6 0 0 1 12 0v13z" fill="#ffc98a"/></svg><span>Foyer</span></h1>
+  <nav id="tabs" aria-label="Main"></nav>
+  <div class="scene" aria-hidden="true">
+    <svg viewBox="0 0 240 200" preserveAspectRatio="xMidYMax slice">
+      <defs>
+        <linearGradient id="lit" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffe2b8"/><stop offset="1" stop-color="#ffb36b"/></linearGradient>
+        <linearGradient id="spill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc98a" stop-opacity=".75"/><stop offset="1" stop-color="#ffc98a" stop-opacity="0"/></linearGradient>
+        <radialGradient id="glow" cx=".5" cy=".55" r=".5"><stop offset="0" stop-color="#ffc98a" stop-opacity=".3"/><stop offset="1" stop-color="#ffc98a" stop-opacity="0"/></radialGradient>
+        <clipPath id="floor"><path d="M0 142h240v58H0z"/></clipPath>
+      </defs>
+      <circle cx="120" cy="92" r="108" fill="url(#glow)"/>
+      <g clip-path="url(#floor)"><path d="M0 142h240v58H0z" fill="#0a272d"/>
+        <g fill="#12404a"><path d="M84 142h12l-8 14H71zM108 142h12v14h-16zM132 142h12l9 14h-16zM156 142h12l18 14h-17zM60 142h12l-18 14H37zM180 142h12l27 14h-17z"/><path d="M88 156h16l-6 18H75zM120 156h17l5 18h-22zM153 156h16l16 18h-22zM54 156h17l-19 18H29zM186 156h16l28 18h-23z"/><path d="M75 174h-23l-30 26h31zM98 174h22v26H90zM142 174h21l18 26h-30zM185 174h22l38 26h-31z"/></g>
+        <path d="M94 142h52l52 58H42z" fill="url(#spill)"/></g>
+      <path d="M82 142V74a38 38 0 0 1 76 0v68z" fill="#1c4a53"/>
+      <path d="M92 142V75a28 28 0 0 1 56 0v67z" fill="url(#lit)"/>
+      <path d="M92 75a28 28 0 0 1 56 0z" fill="#fff1da"/><path d="M92 75h56M120 47v28M100 55l20 20 20-20" stroke="#d98f4a" stroke-width="2" fill="none"/>
+      <path d="M92 142V79l-22 10v66z" fill="#d9541e"/><path d="M88 87l-13 6v22l13-4zM88 119l-13 4v20l13-7z" fill="#b8430f"/><circle cx="74" cy="121" r="2" fill="#ffe2b8"/>
+      <path d="M176 142v-12h14v12z" fill="#d9541e"/><path d="M183 130c-2-12-10-14-14-14 2 8 6 13 14 14zm0 0c0-14 6-22 13-25 1 10-3 21-13 25zm0 0c-3-9-3-19 0-27 4 8 3 19 0 27z" fill="#2f8f7f"/>
+      <path d="M0 142h240" stroke="#1c4a53" stroke-width="2"/>
+    </svg>
+  </div>
+  <div id="status"></div>
+</aside>
+<header class="top" id="tools"></header>
 <main id="main" tabindex="-1"><p class="loading">Opening the lead desk…</p></main>
 <dialog id="dialog"></dialog>
 <div id="toast" role="status"></div>

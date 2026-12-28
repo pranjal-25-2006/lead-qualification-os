@@ -26,3 +26,27 @@ CREATE INDEX IF NOT EXISTS follow_ups_due ON follow_ups (due_at);
 CREATE TABLE IF NOT EXISTS blocked_slots (start_at timestamptz PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS inbound_seen (external_id text PRIMARY KEY, at timestamptz NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS chat_tokens (token_hash text PRIMARY KEY, lead_id text NOT NULL REFERENCES leads ON DELETE CASCADE);
+
+-- Every save is one call, so a distant database costs one round trip instead of a dozen. All of it is stored or none of it.
+CREATE OR REPLACE FUNCTION save_changes(server_epoch integer, p jsonb) RETURNS boolean LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE changed text[] := ARRAY(SELECT jsonb_array_elements_text(p->'changed'));
+BEGIN
+  -- The epoch goes up whenever a server starts, so an older server that is still running cannot overwrite newer data.
+  UPDATE settings SET value = value WHERE key = 'epoch' AND value = to_jsonb(server_epoch);
+  IF NOT FOUND THEN RETURN false; END IF;
+  INSERT INTO settings SELECT * FROM jsonb_populate_recordset(NULL::settings, p->'settings') ON CONFLICT (key) DO UPDATE SET value = excluded.value;
+  DELETE FROM blocked_slots;
+  INSERT INTO blocked_slots SELECT * FROM jsonb_populate_recordset(NULL::blocked_slots, p->'blocked_slots');
+  DELETE FROM leads WHERE id IN (SELECT jsonb_array_elements_text(p->'gone'));
+  INSERT INTO leads SELECT * FROM jsonb_populate_recordset(NULL::leads, p->'leads') ON CONFLICT (id) DO UPDATE SET
+    name = excluded.name, contact = excluded.contact, channel = excluded.channel, stage = excluded.stage, mode = excluded.mode,
+    opted_out = excluded.opted_out, flag = excluded.flag, note = excluded.note, agent_state = excluded.agent_state;
+  INSERT INTO messages SELECT * FROM jsonb_populate_recordset(NULL::messages, p->'messages') ON CONFLICT (id) DO UPDATE SET failed = excluded.failed;
+  DELETE FROM answers WHERE lead_id = ANY(changed);
+  INSERT INTO answers SELECT * FROM jsonb_populate_recordset(NULL::answers, p->'answers');
+  DELETE FROM visits WHERE lead_id = ANY(changed); -- all old visits go first, so two leads can swap times in one save
+  INSERT INTO visits SELECT * FROM jsonb_populate_recordset(NULL::visits, p->'visits');
+  DELETE FROM follow_ups WHERE lead_id = ANY(changed);
+  INSERT INTO follow_ups SELECT * FROM jsonb_populate_recordset(NULL::follow_ups, p->'follow_ups');
+  RETURN true;
+END $$;

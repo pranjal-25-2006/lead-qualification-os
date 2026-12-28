@@ -24,11 +24,12 @@ export class ServerBackend {
   async login(password) { await this.ask('api/login', { password }); }
   async logout() { await this.ask('api/logout', {}); location.reload(); }
   async call(name, args) { const d = await this.ask('api/commands/' + name, args); this.take(d); return d.result; }
+  reset() { return this.call('resetDemo', {}); }
   snapshot() { return { ...this.data, now: Date.now() + this.skew, busy: new Set(this.data.busy), server: true }; }
 }
 
 // The demo: the same engine inside the page, saved only in this browser.
-const KEY = 'foyer-demo-1';
+const KEY = 'foyer-demo-2';
 export class BrowserBackend {
   async start(onChange) {
     let state = null;

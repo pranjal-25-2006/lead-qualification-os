@@ -9,7 +9,7 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 const time = ms => new Date(ms).toISOString(), ms = date => date.getTime();
 const AGENT_KEYS = ['asked', 'asks', 'offered', 'pause', 'quiet', 'locked'];
 // Postgres refuses NUL characters and broken emoji halves, both of which a customer can send.
-const toJson = rows => JSON.stringify(rows, (k, v) => typeof v === 'string' ? v.toWellFormed().replaceAll('\0', '') : v);
+const toJson = data => JSON.stringify(data, (k, v) => typeof v === 'string' ? v.toWellFormed().replaceAll('\0', '') : v);
 
 export class Superseded extends Error { constructor() { super('Another Foyer server has taken over this database.'); } }
 
@@ -114,31 +114,18 @@ export class Database {
       settings: ['offset', 'seq', 'playbook'].map(key => ({ key, value: state[key] })),
       blocked_slots: state.blocked.map(s => ({ start_at: time(s) })),
     };
-    const json = Object.fromEntries(Object.entries(rows).map(([t, r]) => [t, toJson(r)])), changedIds = changed.map(({ l }) => l.id);
-    await this.transaction(async c => {
-      // The epoch goes up whenever a server starts, so an older server that is still running cannot overwrite newer data.
-      if (!(await c.query(`UPDATE settings SET value = value WHERE key = 'epoch' AND value = to_jsonb($1::int)`, [this.epoch])).rowCount) throw new Superseded();
-      const insert = (t, conflict = '') => rows[t].length && c.query(`INSERT INTO ${t} SELECT * FROM jsonb_populate_recordset(NULL::${t}, $1) ${conflict}`, [json[t]]);
-      const update = columns => 'DO UPDATE SET ' + columns.split(' ').map(x => `${x} = excluded.${x}`).join(', ');
-      await insert('settings', `ON CONFLICT (key) ${update('value')}`);
-      await c.query('DELETE FROM blocked_slots'); await insert('blocked_slots');
-      if (gone.length) await c.query('DELETE FROM leads WHERE id = ANY($1)', [gone]);
-      if (!changed.length) return;
-      await insert('leads', `ON CONFLICT (id) ${update('name contact channel stage mode opted_out flag note agent_state')}`);
-      await insert('messages', `ON CONFLICT (id) ${update('failed')}`);
-      // Old visits go first, so two leads can swap times in one save.
-      for (const t of ['answers', 'visits', 'follow_ups']) { await c.query(`DELETE FROM ${t} WHERE lead_id = ANY($1)`, [changedIds]); await insert(t); }
-    });
+    const { rows: [answer] } = await this.pool.query(`SELECT "${this.schema}".save_changes($1, $2) AS ok`, [this.epoch, toJson({ ...rows, gone, changed: changed.map(({ l }) => l.id) })]);
+    if (!answer.ok) throw new Superseded();
     for (const id of gone) { this.saved.delete(id); for (const [t, lead] of this.tokens) if (lead === id) this.tokens.delete(t); }
     for (const { l, p } of changed) this.saved.set(l.id, p);
     this.shared = shared;
   }
 
   // True the first time an id is seen. Messaging providers often deliver the same webhook twice.
-  firstSeen(externalId) { return this.transaction(async c => (await c.query('INSERT INTO inbound_seen (external_id) VALUES ($1) ON CONFLICT DO NOTHING', [hash(externalId)])).rowCount === 1); }
+  firstSeen(externalId) { return this.pool.query(`INSERT INTO "${this.schema}".inbound_seen (external_id) VALUES ($1) ON CONFLICT DO NOTHING`, [hash(externalId)]).then(r => r.rowCount === 1); }
   async saveChatToken(token, leadId) {
     await this.flush(); // the token points at the lead, so the lead has to be there first
-    await this.transaction(c => c.query('INSERT INTO chat_tokens VALUES ($1, $2)', [hash(token), leadId]));
+    await this.pool.query(`INSERT INTO "${this.schema}".chat_tokens VALUES ($1, $2)`, [hash(token), leadId]);
     this.tokens.set(hash(token), leadId);
   }
   leadForToken(token) { return this.tokens.get(hash(token)) ?? null; }

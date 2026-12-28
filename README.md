@@ -4,6 +4,12 @@ An AI lead qualification system. It answers new enquiries, finds out whether the
 
 The demo business is a fictional kitchen studio, and every person in the demo data is invented.
 
+![Dashboard with charts of enquiries, budget and busy hours](docs/dashboard.png)
+
+| Inbox | Pipeline | Agent rules |
+|---|---|---|
+| ![Inbox with a scored conversation](docs/inbox.png) | ![Pipeline board](docs/board.png) | ![How the agent works and its rules](docs/agent.png) |
+
 ## Run it
 
 Needs Node 22.13 or newer and a free [Neon](https://neon.com) Postgres database. No AI key is needed.
@@ -25,16 +31,18 @@ The agent that holds the conversations is written in code: it reads budgets, dat
 
 | Part | How it works |
 |---|---|
+| Dashboard | Enquiries by outcome, the path from enquiry to sale, qualified budget, busy hours, channels and reasons people drop out. Filter by period and channel, hover for detail, or switch a chart to its numbers. |
 | Conversations | One inbox for website, WhatsApp, Instagram, SMS and email leads. Take over from the agent at any moment. |
 | Qualification | Five questions, each worth points. Every answer keeps the customer's own words as evidence. |
 | Bookings | Open times go to qualified leads only. Customers can move or cancel a visit by chatting. |
 | Follow-ups | Three messages when someone goes quiet, a later check-in, and a reminder before each visit. Never at night, and never after "stop". |
-| Playbook | Change questions, points, areas and wording. See which current leads would pass before you save. |
-| CRM | Search, stages, notes, corrections, import and CSV download, plus a funnel report. |
+| Agent rules | Change questions, points, areas and wording. Drag the pass mark and see who would qualify before you save. |
+| CRM | Lead table and drag-and-drop pipeline board, search, stages, notes, corrections, won and lost visits, import and CSV download. |
+| Website chat | One line of code puts the chat bubble on any website: `<script src="https://your-foyer-address/widget.js" async></script>` |
 
 ## Design decisions
 
-**Safe with a database that sleeps.** Neon pauses when idle, so the server works from memory and stores every change in one transaction. A dropped connection is retried and nothing is lost. A message is stored before it is sent, and a newly started server locks out an older one, so two can never overwrite each other. See [`database.js`](server/database.js).
+**Safe with a database that sleeps.** Neon pauses when idle, so the server works from memory and stores every change with one call that is saved whole or not at all, so a distant database adds one round trip and not a dozen. A dropped connection is retried and nothing is lost. A message is stored before it is sent, and a newly started server locks out an older one, so two can never overwrite each other. See [`database.js`](server/database.js).
 
 **The agent talks, the rules decide.** The scripted agent and Claude share six tools and have no other way to change anything. Neither sets the score: they record answers, and [`score.js`](public/core/score.js) does the arithmetic. [`tools.js`](public/core/tools.js) refuses to book an unqualified lead, and refuses an answer whose quote is not in the customer's messages. A persuasive customer cannot talk the agent past those checks.
 

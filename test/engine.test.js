@@ -4,6 +4,7 @@ import { Workspace } from '../public/core/workspace.js';
 import { evaluate } from '../public/core/score.js';
 import { defaultPlaybook, checkPlaybook } from '../public/core/playbook.js';
 import { readMoney, readMonths, readAll, wants } from '../public/core/understand.js';
+import { metrics, scoreSpread } from '../public/core/metrics.js';
 import { toolRunner } from '../public/core/tools.js';
 
 const START = new Date(2027, 2, 1, 10, 0).getTime(); // a Monday morning
@@ -59,13 +60,13 @@ test('a visit can be moved and cancelled by chat', async () => {
 });
 
 test('follow-ups go out on schedule, then stop', async () => {
-  const ws = make(), l = await chat(ws, 'Interested in a new kitchen');
+  const ws = make(), l = await chat(ws, 'Hello, anyone there?');
   await ws.advance({ hours: 24 * 14 });
   assert.equal(l.log.filter(m => m.by === 'follow-up').length, 3); assert.equal(l.stage, 'nurture');
   for (const m of l.log.filter(m => m.by === 'follow-up')) { const h = new Date(m.at).getHours(); assert.ok(h >= 9 && h < 18); }
 });
 test('a reply cancels the waiting follow-up; "stop" ends them all', async () => {
-  const ws = make(), l = await chat(ws, 'Interested in a new kitchen');
+  const ws = make(), l = await chat(ws, 'Hello, anyone there?');
   await ws.receive({ id: l.id, text: 'STOP' });
   assert.equal(l.followUp, null);
   const n = said(l).length;
@@ -118,4 +119,24 @@ test('a follow-up to a qualified lead always offers times that are still open', 
   await ws.advance({ hours: 24 * 4 + 1 });
   await ws.receive({ id: l.id, text: 'the first one' });
   assert.equal(l.stage, 'booked'); assert.ok(l.booking.start > ws.now());
+});
+
+test('dashboard numbers agree with each other and with the leads', async () => {
+  let t = START - 40 * 864e5; const ws = new Workspace({ clock: () => t });
+  await chat(ws, ...GOOD, 'next month', 'The first one please'); // before the period
+  t = START;
+  const won = await chat(ws, ...GOOD, 'next month', 'The first one please'); ws.setStage({ id: won.id, stage: 'won' });
+  await chat(ws, 'We rent and want a full remodel'); await chat(ws, 'Hello, anyone there?');
+  const m = metrics(ws.state, START, { days: 30 });
+  assert.deepEqual([m.now.enquiries, m.now.qualified, m.now.visits, m.now.value], [3, 1, 1, 50000]);
+  assert.deepEqual(m.funnel.map(f => f[1]), [3, 2, 1, 1, 1]); assert.equal(m.wonValue, 50000);
+  assert.equal(m.perDay.length, 30); assert.equal(m.perDay.at(-1).running, 50000);
+  const last = m.perDay.at(-1); assert.equal(last.qualified + last.open + last.closed, last.enquiries);
+  assert.equal(m.heat.flat().reduce((a, b) => a + b), 3); assert.deepEqual(m.reasons, [['Renting', 1]]);
+  assert.equal(metrics(ws.state, START, { channel: 'Email' }).now.enquiries, 0);
+  assert.equal(scoreSpread(ws.state.playbook, ws.state.leads).reduce((a, b) => a + b), 3);
+});
+test('a won lead gets no more automatic messages', async () => {
+  const ws = make(), l = await chat(ws, ...GOOD, 'next month', 'The third one please');
+  assert.equal(l.followUp.kind, 'reminder'); ws.setStage({ id: l.id, stage: 'won' }); assert.equal(l.followUp, null); assert.equal(l.stage, 'won');
 });
