@@ -98,6 +98,16 @@ The server tests need a Postgres to work in, by default `postgres://postgres:pos
 
 They cover reading answers, scoring, double bookings, follow-up timing, opt-outs, takeover, storage, dropped connections, sign-in, webhooks and the Claude tool loop (against a local stand-in for the API, so no key is needed).
 
+## The public demo on Vercel
+
+1. Import this repository at [vercel.com/new](https://vercel.com/new). `vercel.json` sets the build, so leave the settings as they are.
+2. In the project, open Storage and create a new Neon database in Singapore. That adds `DATABASE_URL`.
+3. Redeploy.
+
+Visitors walk straight in and all share one workspace. The first visit of each day **wipes the database** and puts the demo back, so never point this build at a database you want to keep. A function has no memory that others can see, so [`shared.js`](server/shared.js) reloads when another copy has changed something and makes changes one at a time. Screens show the business's own time zone (Toronto) wherever the visitor is.
+
+`npm run build:vercel` makes the build and [`server/vercel.js`](server/vercel.js) is the function. The normal server doesn't use either.
+
 ## Limits
 
 - One server process and one shared team password. Several servers or user accounts would need a different store and sign-in.

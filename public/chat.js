@@ -1,6 +1,6 @@
 // The customer's side of the conversation.
 const $ = id => document.getElementById(id);
-let token = null, shown = '';
+let token = null, shown = '', every = 1500;
 try { token = sessionStorage.getItem('foyer-chat'); } catch {}
 
 async function ask(path, body) {
@@ -10,6 +10,7 @@ async function ask(path, body) {
   return data;
 }
 function draw(chat) {
+  every = chat.every ?? every;
   const key = JSON.stringify([chat.messages.length, chat.typing]); if (key === shown) return; shown = key;
   $('who').textContent = chat.business; $('intro').hidden = true; $('intro').style.display = 'none'; $('name').required = false; $('text').placeholder = 'Write a message';
   $('log').replaceChildren(...chat.messages.map(m => Object.assign(document.createElement('div'), { className: `msg ${m.from === 'me' ? 'out' : 'in'}`, textContent: m.text })), ...(chat.typing ? [typing()] : []));
@@ -19,7 +20,7 @@ const typing = () => { const e = Object.assign(document.createElement('span'), {
 const greeting = text => $('log').replaceChildren(Object.assign(document.createElement('div'), { className: 'msg in', textContent: text }));
 async function poll() {
   if (token) try { draw(await ask('api/chat')); } catch (e) { if (e.status === 401) { token = null; try { sessionStorage.removeItem('foyer-chat'); } catch {} } }
-  setTimeout(poll, document.hidden ? 10_000 : 1500);
+  setTimeout(poll, document.hidden ? Math.max(every, 1500) * 7 : every);
 }
 $('form').addEventListener('submit', async e => {
   e.preventDefault();

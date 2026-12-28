@@ -48,11 +48,17 @@ export class Database {
       await c.query(`CREATE SCHEMA IF NOT EXISTS "${this.schema}"`);
       await c.query(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
       const epoch = (await c.query(`INSERT INTO settings VALUES ('epoch', '1') ON CONFLICT (key) DO UPDATE SET value = to_jsonb((settings.value)::int + 1) RETURNING value`)).rows[0].value;
-      const out = { epoch };
-      for (const [t, order] of [['settings', 'key'], ['leads', 'created_at, id'], ['messages', 'lead_id, position'], ['answers', 'field'], ['visits', 'start_at'], ['follow_ups', 'due_at'], ['blocked_slots', 'start_at'], ['chat_tokens', 'token_hash']]) out[t] = (await c.query(`SELECT * FROM ${t} ORDER BY ${order}`)).rows;
-      return out;
+      return { epoch, state: await this.load(c) };
     });
     this.epoch = read.epoch;
+    return read.state;
+  }
+
+  // Everything stored, as the engine's state, or null for a new database.
+  async load(c) {
+    const read = {};
+    for (const [t, order] of [['settings', 'key'], ['leads', 'created_at, id'], ['messages', 'lead_id, position'], ['answers', 'field'], ['visits', 'start_at'], ['follow_ups', 'due_at'], ['blocked_slots', 'start_at'], ['chat_tokens', 'token_hash']]) read[t] = (await c.query(`SELECT * FROM ${t} ORDER BY ${order}`)).rows;
+    this.saved = new Map(); this.tokens = new Map();
     for (const t of read.chat_tokens) this.tokens.set(t.token_hash, t.lead_id);
     const setting = Object.fromEntries(read.settings.map(r => [r.key, r.value]));
     if (!setting.playbook) return null;
@@ -96,6 +102,7 @@ export class Database {
     }
     this.running = false;
   }
+  sharedPart(state) { return JSON.stringify([state.offset, state.seq, state.playbook, state.blocked]); }
   picture(l) { return { json: JSON.stringify(l), messages: l.log.map(m => JSON.stringify(m)) }; }
 
   async write(state) {
@@ -103,8 +110,8 @@ export class Database {
     const changed = [], ids = new Set();
     for (const l of state.leads) { ids.add(l.id); const p = this.picture(l), old = this.saved.get(l.id); if (old?.json !== p.json) changed.push({ l, p, old }); }
     const gone = [...this.saved.keys()].filter(id => !ids.has(id));
-    const shared = JSON.stringify([state.offset, state.seq, state.playbook, state.blocked]);
-    if (!changed.length && !gone.length && shared === this.shared) return;
+    const shared = this.sharedPart(state);
+    if (!changed.length && !gone.length && shared === this.shared) return false;
     const rows = {
       leads: changed.map(({ l }) => ({ id: l.id, name: l.name, contact: l.contact, channel: l.channel, created_at: time(l.createdAt), stage: l.stage, mode: l.mode, opted_out: l.optedOut, flag: l.flag, note: l.note, agent_state: Object.fromEntries(AGENT_KEYS.map(k => [k, l[k]])) })),
       messages: changed.flatMap(({ l, p, old }) => l.log.flatMap((m, i) => old?.messages[i] === p.messages[i] ? [] : [{ id: m.id, lead_id: l.id, position: i, at: time(m.at), kind: m.kind, sent_by: m.by ?? null, body: m.text, failed: !!m.failed }])),
@@ -114,18 +121,19 @@ export class Database {
       settings: ['offset', 'seq', 'playbook'].map(key => ({ key, value: state[key] })),
       blocked_slots: state.blocked.map(s => ({ start_at: time(s) })),
     };
-    const { rows: [answer] } = await this.pool.query(`SELECT "${this.schema}".save_changes($1, $2) AS ok`, [this.epoch, toJson({ ...rows, gone, changed: changed.map(({ l }) => l.id) })]);
+    const { rows: [answer] } = await (this.client ?? this.pool).query(`SELECT "${this.schema}".save_changes($1, $2) AS ok`, [this.epoch, toJson({ ...rows, gone, changed: changed.map(({ l }) => l.id) })]);
     if (!answer.ok) throw new Superseded();
     for (const id of gone) { this.saved.delete(id); for (const [t, lead] of this.tokens) if (lead === id) this.tokens.delete(t); }
     for (const { l, p } of changed) this.saved.set(l.id, p);
     this.shared = shared;
+    return true;
   }
 
   // True the first time an id is seen. Messaging providers often deliver the same webhook twice.
   firstSeen(externalId) { return this.pool.query(`INSERT INTO "${this.schema}".inbound_seen (external_id) VALUES ($1) ON CONFLICT DO NOTHING`, [hash(externalId)]).then(r => r.rowCount === 1); }
   async saveChatToken(token, leadId) {
-    await this.flush(); // the token points at the lead, so the lead has to be there first
-    await this.pool.query(`INSERT INTO "${this.schema}".chat_tokens VALUES ($1, $2)`, [hash(token), leadId]);
+    if (this.client) await this.write(this.state); else await this.flush(); // the token points at the lead, so the lead has to be there first
+    await (this.client ?? this.pool).query(`INSERT INTO "${this.schema}".chat_tokens VALUES ($1, $2)`, [hash(token), leadId]);
     this.tokens.set(hash(token), leadId);
   }
   leadForToken(token) { return this.tokens.get(hash(token)) ?? null; }

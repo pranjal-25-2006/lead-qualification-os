@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import Anthropic from '@anthropic-ai/sdk';
 import { Database, Superseded } from '../server/database.js';
+import { SharedDatabase } from '../server/shared.js';
 import { createApp } from '../server/app.js';
 import { claudeAgent } from '../server/claude-agent.js';
 import { webhookDelivery } from '../server/deliver.js';
@@ -178,4 +179,46 @@ test('only the customer chat may be shown inside another website', async t => {
   const { url } = await start(t, { password: 'correct horse battery' }), policy = async p => (await fetch(url + p)).headers.get('content-security-policy');
   assert.match(await policy('/chat.html'), /frame-ancestors \*/); assert.match(await policy('/'), /frame-ancestors 'none'/); assert.match(await policy('/index.html'), /frame-ancestors 'none'/);
   assert.deepEqual(await (await fetch(url + '/api/business')).json(), { name: 'Marlow Kitchens' });
+});
+
+async function copies(t, count) {
+  const schema = freshSchema(), list = []; await drop(t, schema);
+  for (let i = 0; i < count; i++) {
+    const database = new SharedDatabase(DB, { schema, log() {} }); await database.open();
+    const app = createApp({ database, state: emptyState(), demo: true, log() {}, shared: { address: () => '1' } }), url = await listen(app.server);
+    t.after(async () => { app.stop(); await database.close(); });
+    const post = (path, body, headers) => fetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+    list.push({ app, database, url, post, state: async () => (await (await fetch(url + '/api/state')).json()).state });
+  }
+  return list;
+}
+test('copies of the public demo share one workspace and never lose a change', async t => {
+  const [a, b] = await copies(t, 2), [x, y] = await Promise.all([a.state(), b.state()]);
+  assert.ok(x.leads.length > 100); assert.deepEqual(plain(x), plain(y));
+  const done = await Promise.all([a, b, a, b, a, b].map((c, i) => c.post('/api/commands/addLead', { name: 'Visitor ' + i, message: 'Hi, we want a new kitchen' })));
+  assert.ok(done.every(r => r.status === 200));
+  const [p, q] = [await a.state(), await b.state()];
+  assert.deepEqual(plain(p), plain(q)); assert.equal(p.leads.length, x.leads.length + 6);
+  assert.ok(p.leads.filter(l => l.name.startsWith('Visitor')).every(l => l.log.some(m => m.kind === 'out')));
+  assert.equal(new Set(p.leads.flatMap(l => l.log.map(m => m.id))).size, p.leads.flatMap(l => l.log).length);
+});
+test('a customer chat started on one copy goes on at another, with the answer in the reply', async t => {
+  const [a, b] = await copies(t, 2);
+  const chat = await (await a.post('/api/chat/start', { name: 'Zed', message: 'Hello' })).json(); assert.equal(chat.messages.at(-1).from, 'them');
+  const r = await b.post('/api/chat', { text: 'We want a full remodel for 40k' }, { authorization: 'Bearer ' + chat.token });
+  assert.equal(r.status, 202); assert.equal((await r.json()).messages.length, 4);
+});
+test('a failed save in a shared copy changes nothing and says so', async t => {
+  const [a] = await copies(t, 1), before = await a.state(), write = a.database.write;
+  a.database.write = async () => { throw new Error('gone'); };
+  assert.equal((await a.post('/api/commands/addLead', { name: 'Lost' })).status, 500);
+  a.database.write = write;
+  assert.deepEqual(plain(await a.state()), plain(before));
+});
+test('the public demo starts over each day', async t => {
+  const [a, b] = await copies(t, 2), { length } = (await a.state()).leads;
+  await a.post('/api/commands/addLead', { name: 'Yesterday' });
+  await a.database.pool.query(`UPDATE "${a.database.schema}".settings SET value = '"2000-01-01"' WHERE key = 'demo_day'`);
+  const next = await b.state(); assert.equal(next.leads.length, length); assert.ok(!next.leads.some(l => l.name === 'Yesterday'));
+  assert.deepEqual(plain(await a.state()), plain(next));
 });

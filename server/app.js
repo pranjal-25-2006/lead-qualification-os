@@ -14,7 +14,8 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 const CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 class Refuse extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-export function createApp({ database, state, agent, agentName = 'scripted', deliver, password = '', webhookSecret = '', demo = false, trustProxy = false, log = console.error }) {
+// shared: for a public demo without a sign-in, run as short-lived copies over a SharedDatabase. { address(req) } names the visitor.
+export function createApp({ database, state, agent, agentName = 'scripted', deliver, password = '', webhookSecret = '', demo = false, trustProxy = false, shared = null, log = console.error }) {
   const live = new Set();
   let queued = false;
   // A message is stored before it is sent, so a crash can never send it twice.
@@ -24,13 +25,15 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     if (!queued) { queued = true; setImmediate(() => { queued = false; for (const r of live) r.write('data: changed\n\n'); }); }
   } });
   database.save(ws.state);
-  const sessions = new Sessions(password), logins = new RateLimit(8, 10 * 6e4), chats = new RateLimit(30, 6e4), newChats = new RateLimit(5, 60 * 6e4);
+  const sessions = new Sessions(password), logins = new RateLimit(8, 10 * 6e4), chats = new RateLimit(30, 6e4), newChats = new RateLimit(5, 60 * 6e4), changes = new RateLimit(60, 6e4);
   const stored = p => p.catch(e => { log(e); throw new Refuse(503, 'The database did not answer. Your change is kept and will be saved when it is back.'); });
-  const background = p => p.catch(e => log(e));
+  // Work that goes on after the reply. A shared copy may be stopped once it has replied, so there it is finished first.
+  const background = p => { const done = p.catch(e => log(e)); return shared ? done : undefined; };
 
   const cookie = req => /(?:^|;\s*)foyer=([\w-]+)/.exec(req.headers.cookie ?? '')?.[1];
-  const ip = req => (trustProxy && req.headers['x-forwarded-for']?.split(',').at(-1).trim()) || req.socket.remoteAddress;
+  const ip = req => shared ? shared.address(req) : (trustProxy && req.headers['x-forwarded-for']?.split(',').at(-1).trim()) || req.socket.remoteAddress;
   const team = req => {
+    if (shared) return;
     if (password) { if (!sessions.valid(cookie(req))) throw new Refuse(401, 'Please sign in.'); }
     // No password means local use only. Checking Host stops other websites reaching it through DNS tricks.
     else if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.headers.host ?? '')) throw new Refuse(403, 'Set ADMIN_PASSWORD to use Foyer from another address.');
@@ -41,6 +44,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     if (!/^application\/json\b/.test(req.headers['content-type'] ?? '')) throw new Refuse(415, 'Send JSON.');
   };
   async function body(req) {
+    if (req.text !== undefined) return req.text;
     let size = 0; const parts = [];
     for await (const c of req) { if ((size += c.length) > 256_000) throw new Refuse(413, 'That is too large.'); parts.push(c); }
     return Buffer.concat(parts).toString('utf8');
@@ -50,13 +54,23 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     let out = Buffer.from(JSON.stringify(data));
     const zip = out.length > 4000 && /\bgzip\b/.test(res.req.headers['accept-encoding'] ?? '');
     if (zip) out = gzipSync(out);
-    res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...(zip && { 'content-encoding': 'gzip' }), ...headers }); res.end(out);
+    const reply = () => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...(zip && { 'content-encoding': 'gzip' }), ...headers }); res.end(out); };
+    if (res.held) res.held = reply; else reply();
   };
-  const snapshot = () => ({ state: ws.state, busy: [...ws.busy], now: ws.now(), agent: agentName, demo, login: !!password });
+  // In a shared copy, each request that touches the workspace waits its turn, and its reply is held until the change is stored.
+  async function inTurn(req, res, work) {
+    if (!shared || req.url.startsWith('/api/health')) return work();
+    const change = req.method === 'POST';
+    if (change) { if (!changes.allow(ip(req))) throw new Refuse(429, 'Too many changes at once. Wait a minute.'); req.text = await body(req); }
+    res.held = () => {};
+    try { await database.turn(ws, change, work); const reply = res.held; res.held = null; reply(); }
+    finally { res.held = null; }
+  }
+  const snapshot = () => ({ state: ws.state, busy: [...ws.busy], now: ws.now(), agent: agentName, demo, login: !!password, open: !!shared, zone: Intl.DateTimeFormat().resolvedOptions().timeZone });
 
   const chatView = id => {
     const l = ws.lead(id);
-    return { name: l.name, business: ws.state.playbook.business, typing: ws.busy.has(id), messages: l.log.filter(m => m.kind !== 'event').map(m => ({ from: m.kind === 'in' ? 'me' : 'them', text: m.text, at: m.at })) };
+    return { name: l.name, business: ws.state.playbook.business, typing: ws.busy.has(id), ...(shared && { every: 6000 }), messages: l.log.filter(m => m.kind !== 'event').map(m => ({ from: m.kind === 'in' ? 'me' : 'them', text: m.text, at: m.at })) };
   };
   const chatLead = req => {
     const id = database.leadForToken(String(req.headers.authorization ?? '').replace(/^Bearer /, ''));
@@ -78,6 +92,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     'GET /api/state': (req, res) => { team(req); send(res, 200, snapshot()); },
     'GET /api/events': (req, res) => {
       team(req);
+      if (shared) { res.writeHead(204); return res.end(); } // no lasting connections: the page checks for news itself
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
       res.write(': connected\n\n'); live.add(res);
       const beat = setInterval(() => res.write(': still here\n\n'), 25_000);
@@ -101,7 +116,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
       if (!newChats.allow(ip(req))) throw new Refuse(429, 'Too many new chats. Try again in an hour.');
       const id = await ws.addLead({ name, contact, channel: 'Website' }), token = newToken();
       await stored(database.saveChatToken(token, id));
-      background(ws.receive({ id, text: message }));
+      await background(ws.receive({ id, text: message }));
       await stored(database.flush());
       send(res, 201, { token, ...chatView(id) });
     },
@@ -112,7 +127,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
       const id = chatLead(req), { text } = json(await body(req));
       if (!String(text ?? '').trim()) throw new Refuse(400, 'Write a message first.');
       if (!chats.allow(id)) throw new Refuse(429, 'Slow down a little, then try again.');
-      background(ws.receive({ id, text }));
+      await background(ws.receive({ id, text }));
       await stored(database.flush());
       send(res, 202, chatView(id));
     },
@@ -126,7 +141,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
       if (!await stored(database.firstSeen(`${m.channel}:${m.id}`))) return send(res, 200, { duplicate: true });
       const from = m.from.trim().slice(0, 120);
       const id = ws.state.leads.findLast(l => l.channel === m.channel && l.contact === from)?.id ?? await ws.addLead({ name: String(m.name || from), contact: from, channel: m.channel });
-      background(ws.receive({ id, text: m.text })); // answer the provider now, the customer when the agent is ready
+      await background(ws.receive({ id, text: m.text })); // answer the provider now, the customer when the agent is ready
       await stored(database.flush());
       send(res, 202, { lead: id });
     },
@@ -158,9 +173,9 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     res.setHeader('x-content-type-options', 'nosniff'); res.setHeader('referrer-policy', 'no-referrer');
     try {
       const path = decodeURIComponent(new URL(req.url, 'http://x').pathname), key = `${req.method} ${path}`;
-      if (Object.hasOwn(routes, key)) return await routes[key](req, res);
+      if (Object.hasOwn(routes, key)) return key === 'GET /api/events' ? routes[key](req, res) : await inTurn(req, res, () => routes[key](req, res));
       const c = /^POST \/api\/commands\/(\w+)$/.exec(key);
-      if (c) return await command(req, res, c[1]);
+      if (c) return await inTurn(req, res, () => command(req, res, c[1]));
       if ((req.method === 'GET' || req.method === 'HEAD') && !path.startsWith('/api/')) return await file(req, res, path);
       throw new Refuse(404, 'Not found.');
     } catch (e) {
@@ -170,8 +185,8 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     }
   });
   let ticking = false;
-  const timer = setInterval(() => { if (!ticking) { ticking = true; background(ws.tick()).finally(() => { ticking = false; }); } }, 15_000);
-  timer.unref();
+  const timer = shared ? null : setInterval(() => { if (!ticking) { ticking = true; background(ws.tick()).finally(() => { ticking = false; }); } }, 15_000);
+  timer?.unref();
   server.on('close', () => clearInterval(timer));
   return { server, ws, stop() { for (const r of live) r.end(); server.close(); server.closeAllConnections(); } };
 }

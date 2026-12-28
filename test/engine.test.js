@@ -6,6 +6,7 @@ import { defaultPlaybook, checkPlaybook } from '../public/core/playbook.js';
 import { readMoney, readMonths, readAll, wants } from '../public/core/understand.js';
 import { metrics, scoreSpread } from '../public/core/metrics.js';
 import { toolRunner } from '../public/core/tools.js';
+import { zoneShift } from '../public/zone.js';
 
 const START = new Date(2027, 2, 1, 10, 0).getTime(); // a Monday morning
 const make = (extra = {}) => new Workspace({ clock: () => START, ...extra });
@@ -139,4 +140,11 @@ test('dashboard numbers agree with each other and with the leads', async () => {
 test('a won lead gets no more automatic messages', async () => {
   const ws = make(), l = await chat(ws, ...GOOD, 'next month', 'The third one please');
   assert.equal(l.followUp.kind, 'reminder'); ws.setStage({ id: l.id, stage: 'won' }); assert.equal(l.followUp, null); assert.equal(l.stage, 'won');
+});
+
+test('screens show the business\'s clock from any time zone, and send back the real time', () => {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone === 'Asia/Kolkata' ? 'America/Toronto' : 'Asia/Kolkata', { shown, real } = zoneShift(zone);
+  const at = Date.UTC(2027, 2, 14, 12, 34, 56, 789), text = (t, timeZone) => new Date(t).toLocaleString('en-US', { timeZone });
+  assert.equal(text(shown(at)), text(at, zone)); assert.equal(real(shown(at)), at);
+  assert.equal(zoneShift(Intl.DateTimeFormat().resolvedOptions().timeZone), null);
 });
