@@ -185,7 +185,7 @@ export function createApp({ database, state, agent, agentName = 'scripted', deli
     }
   });
   let ticking = false;
-  const timer = shared ? null : setInterval(() => { if (!ticking) { ticking = true; background(ws.tick()).finally(() => { ticking = false; }); } }, 15_000);
+  const timer = shared ? null : setInterval(() => { if (!ticking) { ticking = true; ws.tick().catch(e => log(e)).finally(() => { ticking = false; }); } }, 15_000);
   timer?.unref();
   server.on('close', () => clearInterval(timer));
   return { server, ws, stop() { for (const r of live) r.end(); server.close(); server.closeAllConnections(); } };

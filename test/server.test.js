@@ -222,3 +222,12 @@ test('the public demo starts over each day', async t => {
   const next = await b.state(); assert.equal(next.leads.length, length); assert.ok(!next.leads.some(l => l.name === 'Yesterday'));
   assert.deepEqual(plain(await a.state()), plain(next));
 });
+test('the follow-up timer keeps running, also after an error', async t => {
+  const { db: database, schema } = await open(t); await drop(t, schema);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const logged = [], app = createApp({ database, state: emptyState(), demo: true, log: e => logged.push(e.message) });
+  t.after(() => app.stop());
+  let ticks = 0; app.ws.tick = async () => { if (++ticks === 1) throw new Error('first tick failed'); };
+  for (let i = 0; i < 3; i++) { t.mock.timers.tick(15_000); await new Promise(r => setImmediate(r)); }
+  assert.equal(ticks, 3); assert.deepEqual(logged, ['first tick failed']);
+});
